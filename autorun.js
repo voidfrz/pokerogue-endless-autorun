@@ -4,13 +4,18 @@
     window.removeEventListener("keydown", window.prRunBotKeyHandler);
   }
 
+  // Restore original fillText if reloading script
+  if (window._prOrigFillText) {
+    CanvasRenderingContext2D.prototype.fillText = window._prOrigFillText;
+  }
+
   // ================= CONFIGURATION =================
   const CONFIG = {
     toggleKeys: ["\\", "=", "F8"], // Press '\' or '=' (or click HUD) to Start/Stop
     pollMs: 85,                    // Checks screen every 85ms (zero idle delay)
     keyDelayMs: 60,                // Clean spacing for Down -> Right -> Space
     actionCooldownMs: 420,         // Prevents double-firing Run on the same frame
-    maxFailedFlees: 2,             // Stops immediately after 2 failed Run attempts (Boss / Gas)
+    maxFailedFlees: 1,             // Fallback: stops immediately if Run fails on the same wave
     maxIdleSeconds: 9,             // Safety timeout if frozen on a non-menu screen
   };
   // =================================================
@@ -19,10 +24,25 @@
   let tickTimeout = null;
   let wavesFled = 0;
   let pendingRun = false;
+  let lastRunWaveSig = null;
   let failedFleesOnWave = 0;
   let lastProgressTime = Date.now();
   let lastRunTrigger = 0;
   let lastCancelTrigger = 0;
+  let neutralizingGasDetectedAt = 0;
+
+  // Hook Canvas2D fillText (Phaser renders all UI & Ability/Passive popups through this)
+  // Catches "Neutralizing Gas" in both Single and Double battle popups immediately!
+  window._prOrigFillText = CanvasRenderingContext2D.prototype.fillText;
+  CanvasRenderingContext2D.prototype.fillText = function (text, ...args) {
+    if (running && typeof text === "string") {
+      if (/neutralizing\s*gas/i.test(text)) {
+        neutralizingGasDetectedAt = Date.now();
+        stop(`STOPPED (Waves fled: ${wavesFled}): Neutralizing Gas detected!`, "#f87171");
+      }
+    }
+    return window._prOrigFillText.apply(this, [text, ...args]);
+  };
 
   let hud = document.getElementById("pr-run-hud");
   if (!hud) {
@@ -77,21 +97,19 @@
     CANCEL:  () => tapKey("Backspace", "Backspace", 8),
   };
 
-  // Detects strictly whether the "Fight / Ball / Pokémon / Run" box is open
-  // via its unique orange-red vertical left border at x = 97..102, y = 66..85
-  function isCommandMenuOpen() {
+  function probeBattleState() {
     return new Promise((resolve) => {
       requestAnimationFrame(() => {
         const canvas = document.querySelector("canvas");
-        if (!canvas) return resolve(false);
+        if (!canvas) return resolve({ menuOpen: false, waveSig: "" });
         try {
           const probe = document.createElement("canvas");
-          probe.width = 160;
-          probe.height = 90;
+          probe.width = 320;
+          probe.height = 180;
           const ctx = probe.getContext("2d");
-          ctx.drawImage(canvas, 0, 0, 160, 90);
+          ctx.drawImage(canvas, 0, 0, 320, 180);
 
-          const borderData = ctx.getImageData(97, 66, 6, 19).data;
+          const borderData = ctx.getImageData(194, 132, 12, 38).data;
           let redBorderPixels = 0;
           for (let i = 0; i < borderData.length; i += 4) {
             const r = borderData[i], g = borderData[i + 1], b = borderData[i + 2];
@@ -99,9 +117,21 @@
               redBorderPixels++;
             }
           }
-          resolve(redBorderPixels >= 10);
+
+          const waveData = ctx.getImageData(220, 20, 92, 14).data;
+          let sig = 0;
+          for (let i = 0; i < waveData.length; i += 4) {
+            const r = waveData[i], g = waveData[i + 1], b = waveData[i + 2];
+            const isWhiteText = (r > 215 && g > 215 && b > 215) ? 1 : 0;
+            sig = (sig * 31 + isWhiteText) >>> 0;
+          }
+
+          resolve({
+            menuOpen: redBorderPixels >= 35,
+            waveSig: String(sig)
+          });
         } catch (e) {
-          resolve(false);
+          resolve({ menuOpen: false, waveSig: "" });
         }
       });
     });
@@ -113,9 +143,8 @@
     if (!running) return;
 
     const now = Date.now();
-    const menuOpen = await isCommandMenuOpen();
+    const { menuOpen, waveSig } = await probeBattleState();
 
-    // If a Run was just submitted and the command menu closed, the flee input was accepted!
     if (pendingRun && !menuOpen) {
       pendingRun = false;
       wavesFled++;
@@ -123,22 +152,26 @@
       updateHud(`Running away... (Waves fled: ${wavesFled})`, "#4ade80");
     }
 
-    // Safety timeout if stuck on a non-menu screen for too long
     if ((now - lastProgressTime) / 1000 >= CONFIG.maxIdleSeconds) {
       stop(`STOPPED (Waves fled: ${wavesFled}): Stalled / Boss / Gas!`, "#f87171");
       return;
     }
 
     if (menuOpen && now - lastRunTrigger >= CONFIG.actionCooldownMs) {
-      // If menu re-opened right after a flee without a wave transition, Run failed (Boss / Neutralizing Gas)
-      if (failedFleesOnWave >= CONFIG.maxFailedFlees) {
-        stop(`STOPPED (Waves fled: ${wavesFled}): Cannot run (Boss / Neutralizing Gas)!`, "#f87171");
-        return;
+      if (lastRunWaveSig !== null && waveSig === lastRunWaveSig) {
+        failedFleesOnWave++;
+        if (failedFleesOnWave >= CONFIG.maxFailedFlees) {
+          wavesFled = Math.max(0, wavesFled - failedFleesOnWave);
+          stop(`STOPPED (Waves fled: ${wavesFled}): Cannot run (Boss / Neutralizing Gas)!`, "#f87171");
+          return;
+        }
+      } else {
+        failedFleesOnWave = 0;
       }
 
+      lastRunWaveSig = waveSig;
       lastRunTrigger = now;
       pendingRun = true;
-      failedFleesOnWave++;
 
       await Keys.DOWN();
       await sleep(CONFIG.keyDelayMs);
@@ -147,10 +180,6 @@
       await Keys.CONFIRM();
     } else if (!menuOpen && now - lastCancelTrigger >= 120) {
       lastCancelTrigger = now;
-      // Reset failedFleesOnWave once we are in wave transition (after >1.2s outside the command menu)
-      if (now - lastRunTrigger > 1200) {
-        failedFleesOnWave = 0;
-      }
       await Keys.CANCEL();
     }
 
@@ -162,6 +191,7 @@
     running = true;
     wavesFled = 0;
     pendingRun = false;
+    lastRunWaveSig = null;
     failedFleesOnWave = 0;
     lastProgressTime = Date.now();
     lastRunTrigger = 0;
