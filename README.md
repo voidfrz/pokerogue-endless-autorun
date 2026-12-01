@@ -1,6 +1,6 @@
 # PokéRogue Endless Auto-Run
 
-A lightweight browser console script that automates fleeing waves in **PokéRogue Endless mode**. It automatically declines single and double-battle switch-out prompts, tracks waves fled, and stops immediately when it detects a **Neutralizing Gas** popup (ability or passive) or an un-fleeable Boss wave (`XX50`/`XX00`).
+A lightweight browser console script that automates fleeing waves in **PokéRogue Endless mode**. It automatically declines single and double-battle switch-out prompts, tracks your current wave and waves fled, and stops immediately when you hit a **Boss wave (`XX50` / `XX00`)** or **Neutralizing Gas** (ability or passive) before you lose a turn.
 
 ---
 
@@ -26,7 +26,7 @@ A lightweight browser console script that automates fleeing waves in **PokéRogu
 3. If your browser blocks pasting, type `allow pasting` into the console and press `Enter`.
 4. Click the **Copy** button in the top-right corner of the code block below, paste it into the console, and press `Enter`.
 5. Press **`\`** (backslash), **`=`**, **`F8`**, or click the top-left **`[PokéRogue RunBot]`** HUD pill to **Start / Pause**.
-   * The script halts immediately when a **Neutralizing Gas** banner pops up (in single or double battles) or when a flee fails on a Boss wave so your lead doesn't get KO'd.
+   * The script automatically halts on every **50th wave** (`XX50` / `XX00` Boss waves) or whenever **Neutralizing Gas** is detected so you can switch out and fight manually.
 
 ---
 
@@ -39,7 +39,6 @@ A lightweight browser console script that automates fleeing waves in **PokéRogu
     window.removeEventListener("keydown", window.prRunBotKeyHandler);
   }
 
-  // Restore original fillText if reloading script
   if (window._prOrigFillText) {
     CanvasRenderingContext2D.prototype.fillText = window._prOrigFillText;
   }
@@ -48,16 +47,21 @@ A lightweight browser console script that automates fleeing waves in **PokéRogu
   const CONFIG = {
     toggleKeys: ["\\", "=", "F8"], // Press '\' or '=' (or click HUD) to Start/Stop
     pollMs: 85,                    // Checks screen every 85ms (zero idle delay)
-    keyDelayMs: 60,                // Clean spacing for Down -> Right -> Space
-    actionCooldownMs: 420,         // Prevents double-firing Run on the same frame
-    maxFailedFlees: 1,             // Fallback: stops immediately if Run fails on the same wave
+    keyDelayMs: 65,                // Clean spacing for Down -> Right -> Space
+    actionCooldownMs: 480,         // Prevents double-firing Run during double-battle entry
+    maxFailedFlees: 2,             // Fallback if a non-50 wave blocks fleeing
     maxIdleSeconds: 9,             // Safety timeout if frozen on a non-menu screen
   };
   // =================================================
 
+  const NEUTRALIZING_GAS_ID = 256; // PokéRogue AbilityIndex.NEUTRALIZING_GAS
+
   let running = false;
   let tickTimeout = null;
   let wavesFled = 0;
+  let currentWave = null;
+  let checkedBattleRef = null;
+  let capturedScene = null;
   let pendingRun = false;
   let lastRunWaveSig = null;
   let failedFleesOnWave = 0;
@@ -65,13 +69,81 @@ A lightweight browser console script that automates fleeing waves in **PokéRogu
   let lastRunTrigger = 0;
   let lastCancelTrigger = 0;
 
-  // Hook Canvas2D fillText (Phaser renders all UI & Ability/Passive popups through this)
-  // Catches "Neutralizing Gas" in both Single and Double battle popups immediately!
+  const probeCanvas = document.createElement("canvas");
+  probeCanvas.width = 320;
+  probeCanvas.height = 180;
+  const probeCtx = probeCanvas.getContext("2d", { willReadFrequently: true });
+
+  function renderActiveHud() {
+    if (!running) return;
+    const waveLabel = currentWave ? `Wave ${currentWave} | ` : "";
+    updateHud(`${waveLabel}Waves fled:${wavesFled}`, "#4ade80");
+  }
+
+  function setWave(wave) {
+    if (typeof wave !== "number" || Number.isNaN(wave) || wave === currentWave) return;
+    currentWave = wave;
+    renderActiveHud();
+    if (running && currentWave > 0 && currentWave % 50 === 0) {
+      stop(`STOPPED at Wave ${currentWave}: Boss Wave (every 50 waves)!`, "#f87171");
+    }
+  }
+
+  // Inspects PokéRogue's live BattleScene -> currentBattle -> enemyParty
+  function inspectLiveBattle(scene) {
+    if (!running || !scene?.currentBattle) return;
+    const battle = scene.currentBattle;
+    const wave = battle.waveIndex;
+
+    if (typeof wave === "number") {
+      setWave(wave);
+      if (!running) return;
+    }
+
+    if (battle === checkedBattleRef) return;
+    const enemies = battle.enemyParty;
+    if (!Array.isArray(enemies) || enemies.length === 0) return;
+    checkedBattleRef = battle;
+
+    for (const mon of enemies) {
+      if (!mon) continue;
+      try {
+        const abilityId = typeof mon.getAbility === "function" ? mon.getAbility()?.id : mon.abilityIndex;
+        const hasPassive = typeof mon.hasPassive === "function" ? mon.hasPassive() : Boolean(mon.passive);
+        const passiveId = hasPassive && typeof mon.getPassiveAbility === "function" ? mon.getPassiveAbility()?.id : null;
+
+        if (abilityId === NEUTRALIZING_GAS_ID || passiveId === NEUTRALIZING_GAS_ID) {
+          const monName = mon.name || mon.species?.name || "Enemy";
+          stop(`STOPPED${currentWave ? ` at Wave ${currentWave}` : ""}: ${monName} has Neutralizing Gas!`, "#f87171");
+          return;
+        }
+      } catch (e) {}
+    }
+  }
+
+  if (!window._prSceneHooked && window.Phaser?.GameObjects?.Container?.prototype) {
+    const origAdd = window.Phaser.GameObjects.Container.prototype.add;
+    window.Phaser.GameObjects.Container.prototype.add = function (...args) {
+      if (this?.scene?.currentBattle) {
+        capturedScene = this.scene;
+        inspectLiveBattle(capturedScene);
+      }
+      return origAdd.apply(this, args);
+    };
+    window._prSceneHooked = true;
+  }
+
+  // Instant text hook via Canvas2D fillText (catches Neutralizing Gas popup & "Biome - XXXX" header)
   window._prOrigFillText = CanvasRenderingContext2D.prototype.fillText;
   CanvasRenderingContext2D.prototype.fillText = function (text, ...args) {
     if (running && typeof text === "string") {
       if (/neutralizing\s*gas/i.test(text)) {
-        stop(`STOPPED (Waves fled: ${wavesFled}): Neutralizing Gas detected!`, "#f87171");
+        stop(`STOPPED${currentWave ? ` at Wave ${currentWave}` : ""}: Neutralizing Gas detected!`, "#f87171");
+      }
+
+      const waveMatch = text.match(/^[A-Za-zÀ-ÿ0-9 .'-]+\s-\s(\d+)$/);
+      if (waveMatch) {
+        setWave(parseInt(waveMatch[1], 10));
       }
     }
     return window._prOrigFillText.apply(this, [text, ...args]);
@@ -136,13 +208,9 @@ A lightweight browser console script that automates fleeing waves in **PokéRogu
         const canvas = document.querySelector("canvas");
         if (!canvas) return resolve({ menuOpen: false, waveSig: "" });
         try {
-          const probe = document.createElement("canvas");
-          probe.width = 320;
-          probe.height = 180;
-          const ctx = probe.getContext("2d");
-          ctx.drawImage(canvas, 0, 0, 320, 180);
+          probeCtx.drawImage(canvas, 0, 0, 320, 180);
 
-          const borderData = ctx.getImageData(194, 132, 12, 38).data;
+          const borderData = probeCtx.getImageData(194, 132, 12, 38).data;
           let redBorderPixels = 0;
           for (let i = 0; i < borderData.length; i += 4) {
             const r = borderData[i], g = borderData[i + 1], b = borderData[i + 2];
@@ -151,7 +219,7 @@ A lightweight browser console script that automates fleeing waves in **PokéRogu
             }
           }
 
-          const waveData = ctx.getImageData(220, 20, 92, 14).data;
+          const waveData = probeCtx.getImageData(262, 18, 52, 13).data;
           let sig = 0;
           for (let i = 0; i < waveData.length; i += 4) {
             const r = waveData[i], g = waveData[i + 1], b = waveData[i + 2];
@@ -175,6 +243,11 @@ A lightweight browser console script that automates fleeing waves in **PokéRogu
   async function tick() {
     if (!running) return;
 
+    if (capturedScene) {
+      inspectLiveBattle(capturedScene);
+      if (!running) return;
+    }
+
     const now = Date.now();
     const { menuOpen, waveSig } = await probeBattleState();
 
@@ -182,20 +255,11 @@ A lightweight browser console script that automates fleeing waves in **PokéRogu
       pendingRun = false;
       wavesFled++;
       lastProgressTime = now;
-      updateHud(`Running away... (Waves fled: ${wavesFled})`, "#4ade80");
+      renderActiveHud();
     }
 
     if ((now - lastProgressTime) / 1000 >= CONFIG.maxIdleSeconds) {
-      stop(`STOPPED (Waves fled: ${wavesFled}): Stalled / Boss / Gas!`, "#f87171");
-      return;
-    }
-
-    if (menuOpen && now - lastRunTrigger >= CONFIG.actionCooldownMs) {
-      if (lastRunWaveSig !== null && waveSig === lastRunWaveSig) {
-        failedFleesOnWave++;
-        if (failedFleesOnWave >= CONFIG.maxFailedFlees) {
-          wavesFled = Math.max(0, wavesFled - failedFleesOnWave);
-          stop(`STOPPED (Waves fled: ${wavesFled}): Cannot run (Boss / Neutralizing Gas)!`, "#f87171");
+      stop(`STOPPED${currentWave ? ` at Wave ${currentWave}` : ""} (Fled: ${wavesFled}): Stalled!`, "#f87171"); return; }  if (menuOpen && now - lastRunTrigger >= CONFIG.actionCooldownMs) { if (lastRunWaveSig !== null && waveSig === lastRunWaveSig) { failedFleesOnWave++; if (failedFleesOnWave >= CONFIG.maxFailedFlees) { wavesFled = Math.max(0, wavesFled - failedFleesOnWave); stop(`STOPPED${currentWave ? ` at Wave ${currentWave}` : ""}: Cannot run!`, "#f87171");
           return;
         }
       } else {
@@ -223,6 +287,8 @@ A lightweight browser console script that automates fleeing waves in **PokéRogu
     if (running) return;
     running = true;
     wavesFled = 0;
+    currentWave = null;
+    checkedBattleRef = null;
     pendingRun = false;
     lastRunWaveSig = null;
     failedFleesOnWave = 0;
@@ -230,7 +296,7 @@ A lightweight browser console script that automates fleeing waves in **PokéRogu
     lastRunTrigger = 0;
     lastCancelTrigger = 0;
     document.querySelector("canvas")?.focus();
-    updateHud("Running away... (Waves fled: 0)", "#4ade80");
+    renderActiveHud();
     tick();
   }
 
@@ -262,6 +328,6 @@ A lightweight browser console script that automates fleeing waves in **PokéRogu
 | Option | Default | Description |
 | :--- | :--- | :--- |
 | `toggleKeys` | `["\\", "=", "F8"]` | Keys that start or pause the script. |
-| `keyDelayMs` | `60` | Delay (ms) between `Down` → `Right` → `Space`. |
-| `maxFailedFlees` | `1` | Fallback failed flee attempts before auto-stopping on Boss waves. |
+| `keyDelayMs` | `65` | Delay (ms) between `Down` → `Right` → `Space`. |
+| `maxFailedFlees` | `2` | Fallback failed flee attempts before auto-stopping on non-50 waves. |
 | `maxIdleSeconds` | `9` | Safety stop if stuck on a non-battle screen. |
