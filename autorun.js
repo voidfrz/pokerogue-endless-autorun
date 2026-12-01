@@ -13,9 +13,9 @@
     toggleKeys: ["\\", "=", "F8"], // Press '\' or '=' (or click HUD) to Start/Stop
     pollMs: 85,                    // Checks screen every 85ms (zero idle delay)
     keyDelayMs: 65,                // Clean spacing for Down -> Right -> Space
-    actionCooldownMs: 480,         // Prevents double-firing Run during double-battle entry
-    maxFailedFlees: 2,             // Fallback if a non-50 wave blocks fleeing
-    maxIdleSeconds: 9,             // Safety timeout if frozen on a non-menu screen
+    actionCooldownMs: 550,         // Prevents double-firing Run during double-battle entry
+    maxFailedFlees: 2,             // Stops if Run fails twice on the exact same wave number
+    maxIdleSeconds: 15,            // Generous timeout for multi-popup double battles
   };
   // =================================================
 
@@ -28,7 +28,7 @@
   let checkedBattleRef = null;
   let capturedScene = null;
   let pendingRun = false;
-  let lastRunWaveSig = null;
+  let lastRunWave = null;
   let failedFleesOnWave = 0;
   let lastProgressTime = Date.now();
   let lastRunTrigger = 0;
@@ -48,7 +48,11 @@
   function setWave(wave) {
     if (typeof wave !== "number" || Number.isNaN(wave) || wave === currentWave) return;
     currentWave = wave;
+    // Reset stall timer & failed flee counter immediately whenever a new wave loads!
+    lastProgressTime = Date.now();
+    failedFleesOnWave = 0;
     renderActiveHud();
+
     if (running && currentWave > 0 && currentWave % 50 === 0) {
       stop(`STOPPED at Wave ${currentWave}: Boss Wave (every 50 waves)!`, "#f87171");
     }
@@ -98,12 +102,17 @@
     window._prSceneHooked = true;
   }
 
-  // Instant text hook via Canvas2D fillText (catches Neutralizing Gas popup & "Biome - XXXX" header)
+  // Instant text hook via Canvas2D fillText:
+  // 1) Catches "Neutralizing Gas" popup
+  // 2) Catches "You couldn't get away" / "Can't escape" directly from game text!
+  // 3) Tracks exact integer wave from "Biome - XXXX"
   window._prOrigFillText = CanvasRenderingContext2D.prototype.fillText;
   CanvasRenderingContext2D.prototype.fillText = function (text, ...args) {
     if (running && typeof text === "string") {
       if (/neutralizing\s*gas/i.test(text)) {
         stop(`STOPPED${currentWave ? ` at Wave ${currentWave}` : ""}: Neutralizing Gas detected!`, "#f87171");
+      } else if (/couldn't get away|can't escape|cannot run/i.test(text)) {
+        stop(`STOPPED${currentWave ? ` at Wave ${currentWave}` : ""}: Cannot run away!`, "#f87171");
       }
 
       const waveMatch = text.match(/^[A-Za-zÀ-ÿ0-9 .'-]+\s-\s(\d+)$/);
@@ -167,14 +176,14 @@
     CANCEL:  () => tapKey("Backspace", "Backspace", 8),
   };
 
-  function probeBattleState() {
+  // Checks strictly whether the "Fight / Ball / Pokémon / Run" box is open
+  function isCommandMenuOpen() {
     return new Promise((resolve) => {
       requestAnimationFrame(() => {
         const canvas = document.querySelector("canvas");
-        if (!canvas) return resolve({ menuOpen: false, waveSig: "" });
+        if (!canvas) return resolve(false);
         try {
           probeCtx.drawImage(canvas, 0, 0, 320, 180);
-
           const borderData = probeCtx.getImageData(194, 132, 12, 38).data;
           let redBorderPixels = 0;
           for (let i = 0; i < borderData.length; i += 4) {
@@ -183,21 +192,9 @@
               redBorderPixels++;
             }
           }
-
-          const waveData = probeCtx.getImageData(262, 18, 52, 13).data;
-          let sig = 0;
-          for (let i = 0; i < waveData.length; i += 4) {
-            const r = waveData[i], g = waveData[i + 1], b = waveData[i + 2];
-            const isWhiteText = (r > 215 && g > 215 && b > 215) ? 1 : 0;
-            sig = (sig * 31 + isWhiteText) >>> 0;
-          }
-
-          resolve({
-            menuOpen: redBorderPixels >= 35,
-            waveSig: String(sig)
-          });
+          resolve(redBorderPixels >= 35);
         } catch (e) {
-          resolve({ menuOpen: false, waveSig: "" });
+          resolve(false);
         }
       });
     });
@@ -214,7 +211,7 @@
     }
 
     const now = Date.now();
-    const { menuOpen, waveSig } = await probeBattleState();
+    const menuOpen = await isCommandMenuOpen();
 
     if (pendingRun && !menuOpen) {
       pendingRun = false;
@@ -229,18 +226,19 @@
     }
 
     if (menuOpen && now - lastRunTrigger >= CONFIG.actionCooldownMs) {
-      if (lastRunWaveSig !== null && waveSig === lastRunWaveSig) {
+      // Only treat as a failed flee if we have a confirmed integer wave number AND it hasn't changed
+      if (currentWave !== null && lastRunWave !== null && currentWave === lastRunWave) {
         failedFleesOnWave++;
         if (failedFleesOnWave >= CONFIG.maxFailedFlees) {
           wavesFled = Math.max(0, wavesFled - failedFleesOnWave);
-          stop(`STOPPED${currentWave ? ` at Wave ${currentWave}` : ""}: Cannot run!`, "#f87171");
+          stop(`STOPPED at Wave ${currentWave}: Cannot run!`, "#f87171");
           return;
         }
       } else {
         failedFleesOnWave = 0;
       }
 
-      lastRunWaveSig = waveSig;
+      lastRunWave = currentWave;
       lastRunTrigger = now;
       pendingRun = true;
 
@@ -264,7 +262,7 @@
     currentWave = null;
     checkedBattleRef = null;
     pendingRun = false;
-    lastRunWaveSig = null;
+    lastRunWave = null;
     failedFleesOnWave = 0;
     lastProgressTime = Date.now();
     lastRunTrigger = 0;
